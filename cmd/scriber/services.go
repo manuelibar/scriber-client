@@ -158,9 +158,9 @@ func ensurePrivateConfig(repo string) error {
 
 	envPath := filepath.Join(privateDir, ".env")
 	if _, err := os.Stat(envPath); errors.Is(err, os.ErrNotExist) {
-		env := "STT_WHISPER_MODEL=base\n" +
+		env := "STT_WHISPER_MODEL=large-v3\n" +
 			"STT_WHISPER_DEVICE=auto\n" +
-			"STT_WHISPER_LANGUAGE=en\n" +
+			"STT_WHISPER_LANGUAGE=es\n" +
 			"STT_SILENCE_RMS_THRESHOLD=0.0005\n" +
 			"STT_SERVER_HOST=127.0.0.1\n" +
 			"STT_SERVER_PORT=8765\n" +
