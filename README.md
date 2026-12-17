@@ -181,9 +181,46 @@ stt history prune --keep-last 50 --force
 
 Without filters, `stt history prune` targets all transcript history in the configured transcript directory. It prints exact record/file/byte stats and asks for confirmation unless `--force` is passed. Useful filters include `--empty`, `--failed`, `--successful`, `--stream NAME`, `--before DATE`, `--older-than DURATION`, `--keep-last N`, and `--orphan-audio`.
 
+## Focus stream (dictate into the focused window)
+
+Besides attached terminals, the daemon registers a built-in `focus` stream. It
+sits in the normal cycle (`cycle_key`) next to your terminals. Dictation sent to
+it goes to whatever window has keyboard focus — Meet chat, Slack, Discord, the
+browser — instead of a fixed terminal:
+
+1. the text is copied with `wl-copy`;
+2. the paste shortcut (`ctrl+v` by default) is sent through the
+   xdg-desktop-portal **RemoteDesktop** interface (works on GNOME/KDE Wayland,
+   no root, no `ydotool`);
+3. the previous text clipboard is restored ~0.6 s later, unless something new
+   was copied meanwhile. Image clipboards are never overwritten-and-restored.
+
+The focus stream is always on: there is nothing to enable. The first time the
+daemon starts without permission it asks for keyboard access in the background
+(GNOME shows a "Remote Desktop" dialog once; the restore token is saved to
+`~/.local/state/stt/portal-restore-token`). `stt focus status` shows readiness.
+
+Until that permission is granted, or when a dictation is recovered after a
+daemon restart, the text is only copied and a notification asks you to paste it with
+Ctrl+V. Recovered dictations are never typed into whatever window is focused
+later.
+
+```yaml
+focus:
+  name: focus
+  paste_keys: ctrl+v      # ctrl+shift+v / shift+insert also supported
+  restore_clipboard: true
+```
+
+Terminals keep using attached streams; `ctrl+v` is not a paste shortcut in most
+terminals.
+
+Press-and-hold of the talk key always dictates into the focus stream (whatever
+window has keyboard focus); double-tap lock keeps going to the active stream.
+
 ## Hotkey behavior
 
-- Hold the talk key (default `KEY_RIGHTCTRL`) for one second to record; release to transcribe and inject text into the selected stream.
+- Hold the talk key (default `KEY_RIGHTCTRL`) for one second to record; release to transcribe and paste the text into the focused window (focus stream).
 - Double-stroke the talk key to start a locked recording; stroke the talk key again to stop.
 - Press the cancel key (default `KEY_ESC`) to discard the current capture.
 - Tap the cycle key (default `KEY_RIGHTMETA`) to rotate the selected stream.

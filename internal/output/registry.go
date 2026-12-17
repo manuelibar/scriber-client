@@ -1,6 +1,7 @@
 package output
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ func (ptyBackend) Alive(target ipc.Target) bool { return PTYAlive(target) }
 type Registry struct {
 	path    string
 	backend TargetBackend
+	focus   FocusSender
 
 	mu    sync.Mutex
 	state registryFile
@@ -55,6 +57,73 @@ func NewRegistryWithBackend(path string, backend TargetBackend) (*Registry, erro
 		return nil, err
 	}
 	return r, nil
+}
+
+// SetFocusSender installs the backend used by focus-type streams.
+func (r *Registry) SetFocusSender(f FocusSender) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.focus = f
+}
+
+// EnsureFocusStream registers (or removes, when enabled is false) the built-in
+// stream that delivers to the focused window. It never steals the active
+// selection unless nothing else is live.
+func (r *Registry) EnsureFocusStream(name string, enabled bool) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "focus"
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	idx := -1
+	for i, s := range r.state.Streams {
+		if s.Target.TargetType == ipc.TargetTypeFocus {
+			idx = i
+			break
+		}
+	}
+	if !enabled {
+		if idx < 0 {
+			return nil
+		}
+		removed := r.state.Streams[idx]
+		r.state.Streams = append(r.state.Streams[:idx], r.state.Streams[idx+1:]...)
+		if r.isActiveLocked(removed) {
+			r.setActiveToFirstLiveLocked()
+		}
+		return r.saveLocked()
+	}
+
+	now := time.Now().UTC()
+	if idx < 0 {
+		if other := r.findStreamLocked(name); other >= 0 {
+			return fmt.Errorf("stream name %q is already used by a terminal", name)
+		}
+		r.state.Streams = append(r.state.Streams, ipc.Stream{Name: name, AttachedAt: now, LastUsedAt: now})
+		idx = len(r.state.Streams) - 1
+	}
+	s := &r.state.Streams[idx]
+	s.Name = name
+	s.Status = ipc.StreamStatusActive
+	if s.ID == "" {
+		s.ID = "stream_focus"
+	}
+	s.Target = ipc.Target{
+		ID:         "target_focus",
+		StreamID:   s.ID,
+		TargetType: ipc.TargetTypeFocus,
+		TargetRef:  ipc.FocusTargetRef,
+		Label:      name,
+		PID:        os.Getpid(),
+		AttachedAt: now,
+		LastSeenAt: now,
+	}
+	if r.activeIndexLocked() < 0 {
+		r.setActiveLocked(*s)
+	}
+	return r.saveLocked()
 }
 
 func (r *Registry) load() error {
@@ -422,13 +491,40 @@ func (r *Registry) SendTextToStream(name, text string) (string, error) {
 	if text == "" {
 		return "", fmt.Errorf("text is empty")
 	}
+	label, _, err := r.Deliver(context.Background(), name, text, true)
+	return label, err
+}
+
+// Deliver sends text to the named stream. For focus streams allowPaste=false
+// only copies to the clipboard (used for stale/recovered dictations, which
+// must not be typed into whatever window happens to be focused now).
+func (r *Registry) Deliver(ctx context.Context, name, text string, allowPaste bool) (string, FocusResult, error) {
+	if text == "" {
+		return "", FocusResult{}, fmt.Errorf("text is empty")
+	}
 	stream := r.Stream(name)
 	if stream == nil {
-		return "", fmt.Errorf("stream %q has no live target", name)
+		return "", FocusResult{}, fmt.Errorf("stream %q has no live target", name)
 	}
-	if err := SendText(stream.Target, text); err != nil {
-		_ = r.PruneDead()
-		return streamLabel(*stream), err
+	var result FocusResult
+	if stream.Target.TargetType == ipc.TargetTypeFocus {
+		r.mu.Lock()
+		focus := r.focus
+		r.mu.Unlock()
+		if focus == nil {
+			return streamLabel(*stream), result, fmt.Errorf("focus delivery is not configured")
+		}
+		res, err := focus.SendFocus(ctx, text, allowPaste)
+		if err != nil {
+			return streamLabel(*stream), res, err
+		}
+		result = res
+	} else {
+		if err := SendText(stream.Target, text); err != nil {
+			_ = r.PruneDead()
+			return streamLabel(*stream), result, err
+		}
+		result.Pasted = true
 	}
 
 	r.mu.Lock()
@@ -437,10 +533,10 @@ func (r *Registry) SendTextToStream(name, text string) (string, error) {
 	if idx >= 0 {
 		r.state.Streams[idx].LastUsedAt = time.Now().UTC()
 		if err := r.saveLocked(); err != nil {
-			return streamLabel(*stream), err
+			return streamLabel(*stream), result, err
 		}
 	}
-	return streamLabel(*stream), nil
+	return streamLabel(*stream), result, nil
 }
 
 // PruneDead marks streams whose target process/socket no longer exists as dead.
@@ -449,7 +545,7 @@ func (r *Registry) PruneDead() []string {
 	checks := make([]ipc.Stream, 0, len(r.state.Streams))
 	for i := range r.state.Streams {
 		s := r.state.Streams[i]
-		if s.Status == ipc.StreamStatusDead || s.Target.TargetRef == "" {
+		if s.Status == ipc.StreamStatusDead || s.Target.TargetRef == "" || s.Target.TargetType == ipc.TargetTypeFocus {
 			continue
 		}
 		checks = append(checks, s)
@@ -613,7 +709,10 @@ func firstAvailableSlot(used map[int]bool) int {
 }
 
 func streamIsLive(s ipc.Stream) bool {
-	return s.Status == ipc.StreamStatusActive && s.Target.TargetType == ipc.TargetTypePTY && s.Target.TargetRef != ""
+	if s.Status != ipc.StreamStatusActive || s.Target.TargetRef == "" {
+		return false
+	}
+	return s.Target.TargetType == ipc.TargetTypePTY || s.Target.TargetType == ipc.TargetTypeFocus
 }
 
 func streamLabel(s ipc.Stream) string {

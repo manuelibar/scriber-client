@@ -40,12 +40,28 @@ type UI struct {
 	Notifications bool `yaml:"notifications"`
 }
 
+// Focus configures the built-in "focus" stream: dictation goes to whatever
+// window has keyboard focus (clipboard + synthetic paste shortcut). The focus
+// stream is always on and press-and-hold dictation always goes to it.
+type Focus struct {
+	Name string `yaml:"name"`
+	// PasteKeys is the shortcut sent after copying, e.g. "ctrl+v",
+	// "ctrl+shift+v" or "shift+insert".
+	PasteKeys string `yaml:"paste_keys"`
+	// RestoreClipboard puts the previous text clipboard back after pasting.
+	RestoreClipboard bool `yaml:"restore_clipboard"`
+	// TokenPath stores the portal restore token so the permission dialog is
+	// only shown once.
+	TokenPath string `yaml:"token_path"`
+}
+
 type Config struct {
 	Hotkey  Hotkey  `yaml:"hotkey"`
 	Audio   Audio   `yaml:"audio"`
 	Server  Server  `yaml:"server"`
 	Storage Storage `yaml:"storage"`
 	UI      UI      `yaml:"ui"`
+	Focus   Focus   `yaml:"focus"`
 }
 
 const MinHoldThresholdMs = 1000
@@ -80,6 +96,12 @@ func Defaults() *Config {
 			Beeps:         true,
 			Notifications: true,
 		},
+		Focus: Focus{
+			Name:             "focus",
+			PasteKeys:        "ctrl+v",
+			RestoreClipboard: true,
+			TokenPath:        filepath.Join(state, "portal-restore-token"),
+		},
 	}
 }
 
@@ -108,6 +130,7 @@ func Load(path string) (*Config, error) {
 	cfg.Normalize()
 	cfg.Storage.TranscriptsDir = ExpandPath(cfg.Storage.TranscriptsDir)
 	cfg.Storage.RegistryPath = ExpandPath(cfg.Storage.RegistryPath)
+	cfg.Focus.TokenPath = ExpandPath(cfg.Focus.TokenPath)
 	return cfg, nil
 }
 
@@ -117,6 +140,16 @@ func (c *Config) Normalize() {
 	}
 	if c.Server.TimeoutMs < MinServerTimeoutMs {
 		c.Server.TimeoutMs = MinServerTimeoutMs
+	}
+	defaults := Defaults()
+	if strings.TrimSpace(c.Focus.Name) == "" {
+		c.Focus.Name = defaults.Focus.Name
+	}
+	if strings.TrimSpace(c.Focus.PasteKeys) == "" {
+		c.Focus.PasteKeys = defaults.Focus.PasteKeys
+	}
+	if strings.TrimSpace(c.Focus.TokenPath) == "" {
+		c.Focus.TokenPath = defaults.Focus.TokenPath
 	}
 }
 

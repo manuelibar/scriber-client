@@ -189,7 +189,7 @@ func TestDeliveryWorkerInjectsTranscriptAndSavesVisibleHistory(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	jobs := make(chan string, 1)
-	go deliveryWorkerLoop(ctx, store, reg, cfg, state, jobs)
+	go deliveryWorkerLoop(ctx, store, reg, cfg, state, jobs, nil)
 	jobs <- meta.CaptureID
 
 	waitFor(t, 300*time.Millisecond, func() bool {
@@ -301,4 +301,61 @@ func registryWithSlotsAt(t *testing.T) (*output.Registry, string) {
 		t.Fatalf("NewRegistry() error = %v", err)
 	}
 	return reg, path
+}
+
+func TestHoldGoesToFocusWhileDoubleTapKeepsActiveStream(t *testing.T) {
+	reg := registryWithSlots(t)
+	if err := reg.EnsureFocusStream("focus", true); err != nil {
+		t.Fatal(err)
+	}
+	_, active, _ := reg.Streams()
+	holdCaptureStream = "focus"
+	defer func() { holdCaptureStream = "" }()
+
+	recorder := make(chan recorderCommand, 2)
+	state := &daemonState{fsmState: hotkey.StateIdle.String()}
+	locked := false
+
+	routeCommand(context.Background(), hotkey.Command{Action: hotkey.ActionStartMomentaryCapture}, recorder, reg, nil, state, &locked)
+	hold := <-recorder
+	if hold.options.TargetType != ipc.TargetTypeFocus || hold.options.TargetStream != "focus" {
+		t.Fatalf("hold target = %q/%q, want focus", hold.options.TargetType, hold.options.TargetStream)
+	}
+
+	routeCommand(context.Background(), hotkey.Command{Action: hotkey.ActionToggleLockedCapture}, recorder, reg, nil, state, &locked)
+	tap := <-recorder
+	if tap.options.TargetStream != active || tap.options.TargetType == ipc.TargetTypeFocus {
+		t.Fatalf("double-tap target = %q/%q, want active %q", tap.options.TargetType, tap.options.TargetStream, active)
+	}
+
+	// Focus disabled → hold falls back to the active stream.
+	if err := reg.EnsureFocusStream("focus", false); err != nil {
+		t.Fatal(err)
+	}
+	locked = false
+	routeCommand(context.Background(), hotkey.Command{Action: hotkey.ActionStartMomentaryCapture}, recorder, reg, nil, state, &locked)
+	if fb := <-recorder; fb.options.TargetStream != active {
+		t.Fatalf("fallback target = %q, want %q", fb.options.TargetStream, active)
+	}
+}
+
+func TestSetupFocusStreamAlwaysRoutesHoldToFocus(t *testing.T) {
+	reg := registryWithSlots(t)
+	cfg := config.Defaults()
+	// A token on disk keeps the test from asking the desktop portal.
+	cfg.Focus.TokenPath = filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(cfg.Focus.TokenPath, []byte("fake\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { holdCaptureStream = "" }()
+	if portal := setupFocusStream(reg, cfg); portal == nil {
+		t.Fatal("setupFocusStream() returned no portal keyboard")
+	}
+	if holdCaptureStream != cfg.Focus.Name {
+		t.Fatalf("holdCaptureStream = %q, want %q", holdCaptureStream, cfg.Focus.Name)
+	}
+	opts, ok := captureOptionsForHold(reg)
+	if !ok || opts.TargetType != ipc.TargetTypeFocus {
+		t.Fatalf("hold target = %q, want focus", opts.TargetType)
+	}
 }

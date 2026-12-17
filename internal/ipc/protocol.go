@@ -4,6 +4,10 @@ import "time"
 
 const (
 	TargetTypePTY = "pty"
+	// TargetTypeFocus delivers text to whatever window has keyboard focus:
+	// clipboard + synthetic paste shortcut through the desktop portal.
+	TargetTypeFocus = "focus"
+	FocusTargetRef  = "desktop-focus"
 
 	StreamStatusActive   = "active"
 	StreamStatusDead     = "dead"

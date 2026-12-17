@@ -28,6 +28,7 @@ func newRootCmd() *cobra.Command {
 		historyCmd(),
 		monitorCmd(),
 		doctorCmd(),
+		focusCmd(),
 	)
 	return root
 }

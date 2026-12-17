@@ -248,6 +248,10 @@ func runDaemon(parent context.Context, cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
+	daemonStartedAt = time.Now()
+	if portal := setupFocusStream(reg, cfg); portal != nil {
+		defer portal.Close()
+	}
 
 	state := &daemonState{fsmState: hotkey.StateIdle.String(), jobs: map[string]ipc.JobSnapshot{}}
 	var serviceWG sync.WaitGroup
@@ -264,6 +268,7 @@ func runDaemon(parent context.Context, cfg *config.Config) error {
 		cancel()
 	}
 	ipcSrv := ipc.NewServer(config.SocketPath(), reg, state, requestShutdown, cfg.Storage.TranscriptsDir)
+	notifier := notify.NewWorker(ctx, cfg.UI.Notifications, 8)
 	goService(func() {
 		if err := ipcSrv.Serve(ctx); err != nil {
 			slog.Error("ipc server", "err", err)
@@ -274,7 +279,6 @@ func runDaemon(parent context.Context, cfg *config.Config) error {
 	goService(func() { levelLoop(ctx, mic, state) })
 	goService(func() { pruneLoop(ctx, reg) })
 
-	notifier := notify.NewWorker(ctx, cfg.UI.Notifications, 8)
 	commands := make(chan hotkey.Command, 32)
 	goService(func() {
 		hotkey.RunRecognizer(ctx, hotkey.FSMConfig{
@@ -295,7 +299,9 @@ func runDaemon(parent context.Context, cfg *config.Config) error {
 	goService(func() { recorderLoop(ctx, mic, captureStore, cfg, state, recorderCommands, finalizedCaptures) })
 	goService(func() { finalizerLoop(ctx, captureStore, state, finalizedCaptures, asrJobs) })
 	goService(func() { asrWorkerLoop(ctx, captureStore, asrClient, cfg, state, asrJobs, deliveryJobs) })
-	goService(func() { deliveryWorkerLoop(ctx, captureStore, reg, cfg, state, deliveryJobs) })
+	goService(func() {
+		deliveryWorkerLoop(ctx, captureStore, reg, cfg, state, deliveryJobs, notifier)
+	})
 
 	if err := recoverDurableWorkflow(ctx, captureStore, state, asrJobs, deliveryJobs); err != nil {
 		slog.Warn("capture recovery", "err", err)
@@ -340,7 +346,7 @@ func routeCommand(ctx context.Context, cmd hotkey.Command, recorderCommands chan
 	switch cmd.Action {
 	case hotkey.ActionStartMomentaryCapture:
 		*lockedCaptureActive = false
-		options, ok := captureOptionsForActiveStream(reg)
+		options, ok := captureOptionsForHold(reg)
 		if ok {
 			sendRecorderCommand(ctx, recorderCommands, hotkey.ActionStartMomentaryCapture, options)
 		}
@@ -373,8 +379,26 @@ func routeCommand(ctx context.Context, cmd hotkey.Command, recorderCommands chan
 	}
 }
 
+// holdCaptureStream names the stream that press-and-hold dictation goes to:
+// always the focus stream once it is set up. Empty → the active stream.
+var holdCaptureStream string
+
+// captureOptionsForHold targets the hold stream when configured and live,
+// falling back to the active stream.
+func captureOptionsForHold(reg *output.Registry) (persist.CaptureOptions, bool) {
+	if holdCaptureStream != "" {
+		if stream := reg.Stream(holdCaptureStream); stream != nil {
+			return captureOptionsForStream(stream), true
+		}
+	}
+	return captureOptionsForActiveStream(reg)
+}
+
 func captureOptionsForActiveStream(reg *output.Registry) (persist.CaptureOptions, bool) {
-	stream := reg.ActiveStream()
+	return captureOptionsForStream(reg.ActiveStream()), true
+}
+
+func captureOptionsForStream(stream *ipc.Stream) persist.CaptureOptions {
 	options := persist.CaptureOptions{Kind: persist.CaptureKindDictation}
 	if stream != nil {
 		options.TargetStream = daemonStreamLabel(*stream)
@@ -382,7 +406,7 @@ func captureOptionsForActiveStream(reg *output.Registry) (persist.CaptureOptions
 		options.TargetRef = stream.Target.TargetRef
 		options.Language = stream.Language
 	}
-	return options, true
+	return options
 }
 
 func sendRecorderCommand(ctx context.Context, ch chan<- recorderCommand, action hotkey.Action, options persist.CaptureOptions) {
@@ -594,7 +618,12 @@ func transcriptionTimeout(cfg *config.Config, audioMs int) time.Duration {
 	return timeout
 }
 
-func deliveryWorkerLoop(ctx context.Context, store *persist.CaptureStore, reg *output.Registry, cfg *config.Config, state *daemonState, jobs <-chan string) {
+// daemonStartedAt separates live dictations from captures recovered from a
+// previous daemon run. Recovered focus deliveries are only copied to the
+// clipboard: the window focused now is not the one the user dictated for.
+var daemonStartedAt time.Time
+
+func deliveryWorkerLoop(ctx context.Context, store *persist.CaptureStore, reg *output.Registry, cfg *config.Config, state *daemonState, jobs <-chan string, notifier *notify.Worker) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -641,7 +670,7 @@ func deliveryWorkerLoop(ctx context.Context, store *persist.CaptureStore, reg *o
 				failCapture(store, state, cfg.Storage.TranscriptsDir, meta.CaptureID, persist.StageDelivering, err, false)
 				continue
 			}
-			if _, err := reg.SendTextToStream(meta.TargetStream, text+" "); err != nil {
+			if err := deliverToStream(ctx, reg, meta, text, notifier); err != nil {
 				slog.Warn("deliver transcript", "capture_id", meta.CaptureID, "stream", meta.TargetStream, "err", err)
 				failCapture(store, state, cfg.Storage.TranscriptsDir, meta.CaptureID, persist.StageDelivering, err, true)
 				continue
@@ -663,6 +692,21 @@ func deliveryWorkerLoop(ctx context.Context, store *persist.CaptureStore, reg *o
 			slog.Info("delivered transcript", "capture_id", delivered.CaptureID, "stream", delivered.TargetStream, "target", delivered.TargetRef, "chars", len(delivered.Transcript), "audio_ms", delivered.AudioMs, "infer_ms", delivered.InferenceMs)
 		}
 	}
+}
+
+func deliverToStream(ctx context.Context, reg *output.Registry, meta persist.CaptureMeta, text string, notifier *notify.Worker) error {
+	allowPaste := !meta.CreatedAt.Before(daemonStartedAt)
+	_, result, err := reg.Deliver(ctx, meta.TargetStream, text+" ", allowPaste)
+	if err != nil {
+		return err
+	}
+	if meta.TargetType == ipc.TargetTypeFocus && !result.Pasted {
+		slog.Info("focus delivery copied only", "capture_id", meta.CaptureID, "reason", result.Reason)
+		if notifier != nil {
+			notifier.Send("stt: copiado al clipboard", "Pegalo con Ctrl+V ("+result.Reason+")")
+		}
+	}
+	return nil
 }
 
 func recoverDurableWorkflow(ctx context.Context, store *persist.CaptureStore, state *daemonState, asrJobs chan<- string, deliveryJobs chan<- string) error {
@@ -721,6 +765,9 @@ func captureRecord(dir string, meta persist.CaptureMeta, success bool, failure e
 		errText = failure.Error()
 	}
 	mode := ipc.TargetTypePTY
+	if meta.TargetType != "" {
+		mode = meta.TargetType
+	}
 	if meta.TargetRef == "" {
 		mode = "noop"
 	}
@@ -888,4 +935,37 @@ func pruneLoop(ctx context.Context, reg *output.Registry) {
 			}
 		}
 	}
+}
+
+// setupFocusStream wires the built-in "focus" stream (clipboard + paste
+// shortcut into the focused window). It is always on, and press-and-hold
+// dictation always goes to it. Returns the portal keyboard so the caller can
+// close its session on shutdown.
+func setupFocusStream(reg *output.Registry, cfg *config.Config) *output.PortalKeyboard {
+	holdCaptureStream = cfg.Focus.Name
+	if err := reg.EnsureFocusStream(cfg.Focus.Name, true); err != nil {
+		slog.Warn("focus stream", "err", err)
+		return nil
+	}
+	sender := &output.DesktopFocus{
+		Clipboard:        output.WLClipboard{},
+		RestoreClipboard: cfg.Focus.RestoreClipboard,
+		SettleDelay:      60 * time.Millisecond,
+		RestoreDelay:     600 * time.Millisecond,
+	}
+	var portal *output.PortalKeyboard
+	chord, err := output.ParseChord(cfg.Focus.PasteKeys)
+	if err != nil {
+		slog.Warn("focus paste_keys; copy-only mode", "err", err)
+	} else {
+		// A dictation never blocks on the permission dialog: without a token
+		// the text is copied and the dialog is requested in the background.
+		portal = &output.PortalKeyboard{TokenPath: cfg.Focus.TokenPath, IdleTimeout: 20 * time.Second}
+		sender.Keys = portal
+		sender.Chord = chord
+		portal.RequestAuthorization()
+	}
+	reg.SetFocusSender(sender)
+	slog.Info("focus stream ready", "name", cfg.Focus.Name, "auto_paste", sender.Keys != nil, "paste_keys", cfg.Focus.PasteKeys, "permission", portal != nil && portal.HasToken())
+	return portal
 }
